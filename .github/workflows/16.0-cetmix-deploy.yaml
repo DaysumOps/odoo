@@ -1,0 +1,164 @@
+name: CETMIX_16_DEPLOY
+
+on:
+  push:
+    branches:
+      - 16.0-cetmix
+
+concurrency:
+  group: cetmix-16-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  image_name: ghcr.io/daysumops/16.0-cetmix
+
+jobs:
+  # Build and check each image on its native architecture.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Check out Odoo source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile-16
+          platforms: linux/${{ matrix.arch }}
+          provenance: false
+          cache-from: type=gha,scope=odoo16-cetmix-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=odoo16-cetmix-${{ matrix.arch }}
+          outputs: >-
+            type=image,name=${{ env.image_name }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Check standalone startup before tagging
+        env:
+          IMAGE: ${{ env.image_name }}@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker network create --internal cetmix-check
+          trap 'docker rm -fv cetmix-web cetmix-db || true; docker network rm cetmix-check' EXIT
+          POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export POSTGRES_PASSWORD PASSWORD="$POSTGRES_PASSWORD"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          docker run -d --name cetmix-db --network cetmix-check \
+            -e POSTGRES_DB=postgres -e POSTGRES_USER=odoo -e POSTGRES_PASSWORD postgres:16
+          mkdir -p "$RUNNER_TEMP/addons"
+          printf '%s\n' '[options]' 'addons_path = /mnt/extra-addons' 'workers = 2' \
+            'server_wide_modules = base,web' > "$RUNNER_TEMP/odoo.conf"
+          options=(
+            --network cetmix-check
+            -v "$RUNNER_TEMP/addons:/mnt/extra-addons"
+            -v "$RUNNER_TEMP/odoo.conf:/etc/odoo/odoo.conf:ro"
+            -e HOST=cetmix-db -e PORT=5432 -e USER=odoo -e PASSWORD
+          )
+          docker run --rm "${options[@]}" "$IMAGE" -d cetmix_ci -i base,web \
+            --without-demo=all --no-http --workers=0 --stop-after-init
+          docker run -d --name cetmix-web "${options[@]}" "$IMAGE"
+          trap 'docker logs cetmix-web' ERR
+          docker exec cetmix-web curl -fsS --retry 24 --retry-all-errors --retry-delay 2 \
+            --max-time 5 'http://127.0.0.1:8069/web/health?db_server_status=1' \
+            | jq -e '.status == "pass" and .db_server_status == true'
+          docker exec cetmix-web curl -fsS --retry 12 --retry-all-errors --retry-delay 2 \
+            --max-time 5 'http://127.0.0.1:8072/web/health' | jq -e '.status == "pass"'
+          docker exec cetmix-web python3 -c "import sys; assert sys.version_info[:2] == (3, 11)"
+          docker exec cetmix-web python3 -m pip check
+          docker exec cetmix-web sh -ec '
+            printf "%s" "<html><body>Standalone PDF</body></html>" |
+              wkhtmltopdf --quiet --footer-center "[page]" - /tmp/check.pdf
+            test "$(head -c 5 /tmp/check.pdf)" = "%PDF-"
+          '
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Stitches the two single-arch manifests into one multi-arch tag, so
+  # every server pulls the same reference regardless of its architecture.
+  merge:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          sha_short="${GITHUB_SHA:0:6}"
+          refs=()
+          for digest in *; do
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            refs+=("${IMAGE_NAME}@sha256:${digest}")
+          done
+          [[ "${#refs[@]}" -eq 2 ]]
+          echo "merging: ${refs[*]}"
+          docker buildx imagetools create \
+            --tag "${IMAGE_NAME}:${sha_short}" \
+            --tag "${IMAGE_NAME}:latest" \
+            "${refs[@]}"
+        env:
+          IMAGE_NAME: ${{ env.image_name }}
+
+      - name: Inspect result
+        run: |
+          docker buildx imagetools inspect "${IMAGE_NAME}:latest"
+        env:
+          IMAGE_NAME: ${{ env.image_name }}

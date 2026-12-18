@@ -1,236 +1,74 @@
-# Debian Bullseye with Python 3.10 in /usr/local (avoids bullseye default Python 3.9)
-FROM python:3.10-slim-bullseye
+# syntax=docker/dockerfile:1
+FROM python:3.11-slim-trixie@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS python-base
 
-SHELL ["/bin/bash", "-xo", "pipefail", "-c"]   
- 
-# Generate locale C.UTF-8 for postgres and general locale data  
-ENV LANG=C.UTF-8
-USER root
+# Build the native extensions on the target architecture. Tower supplies addon
+# requirements separately, after it selects this image for a standalone server.
+FROM python-base AS wheels
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential libldap-dev libpq-dev libsasl2-dev libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt /build/requirements.txt
+# Odoo 16 and some of its build backends still import pkg_resources.
+RUN echo 'setuptools==80.9.0' > /build/build-constraints.txt \
+    && python3 -m pip install --no-cache-dir 'pip==25.3' \
+    && python3 -m pip wheel --no-cache-dir --wheel-dir=/wheels \
+        --build-constraint /build/build-constraints.txt \
+        'setuptools==80.9.0' -r /build/requirements.txt
 
-# Retrieve the target architecture
+# Use the bundled npm in the build stage instead of installing its Debian dependency tree.
+FROM node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS assets
+RUN npm install --prefix /opt/rtlcss --omit=dev --ignore-scripts --no-audit --no-fund rtlcss@4.4.0
+
+FROM python-base
 ARG TARGETARCH
-# Debian bullseye is EOL: bullseye (and bullseye-security) moved to archive.debian.org,
-# so the live pools return 404 and the build died at "apt-get upgrade".
-RUN sed -i \
-        -e 's|http://deb.debian.org/debian-security|http://archive.debian.org/debian-security|g' \
-        -e 's|http://deb.debian.org/debian|http://archive.debian.org/debian|g' \
-        -e 's|http://security.debian.org|http://archive.debian.org|g' \
-        /etc/apt/sources.list && \
-    echo "deb http://archive.debian.org/debian bullseye main" | tee -a /etc/apt/sources.list && \
-    echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99archive && \
-    echo 'Acquire::AllowInsecureRepositories "true";' >> /etc/apt/apt.conf.d/99archive
-
-RUN apt-get update && \
-    apt-get upgrade -y
- 
-RUN apt-get install -y --no-install-recommends \
-        build-essential \
-        libpq-dev \
-        libxml2-dev \
-        libxslt1-dev \
-        libldap2-dev \
-        libsasl2-dev \
-        libssl-dev \
-        fonts-noto-cjk \
-        git \
-        gnupg \
-        node-less \
-        ca-certificates \
-        curl \
-        dirmngr \
-        npm \
-        python3-magic \
-        python3-num2words \
-        python3-odf \
-        python3-pdfminer \
-        python3-phonenumbers \
-        python3-pyldap \
-        python3-qrcode \
-        python3-renderpm \
-        python3-setuptools \
-        python3-slugify \
-        python3-vobject \
-        python3-watchdog \
-        python3-xlrd \
-        python3-xlwt \
-        nginx \
-        supervisor \
-        xz-utils \
-        libcups2-dev \
-        odbc-postgresql \
-        redis-server \
-        unixodbc-dev \
-        awscli \
-        cups \
-        wget \
-        libevent-dev \
-        libuv1-dev \
-        cython3 \
-        nano && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
-    
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ghostscript \
-        fonts-liberation \
-        fonts-dejavu \
-        icc-profiles-free \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
-
-RUN ln -sf /usr/local/bin/pip3 /usr/bin/pip3 && \
-    ln -sf /usr/local/bin/pip /usr/bin/pip
-
-# Install wkhtmltopdf with multi-architecture support
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        apache2-utils \
-        xfonts-75dpi \
-        xfonts-base \
-        ca-certificates \
-        curl && \
-    if [ "$TARGETARCH" = "amd64" ]; then \
-        curl -o wkhtmltox.deb -sSL https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6-1/wkhtmltox_0.12.6-1.buster_amd64.deb && \
-        dpkg -i wkhtmltox.deb || apt-get install -f -y && \
-        rm -f wkhtmltox.deb; \
-    elif [ "$TARGETARCH" = "arm64" ]; then \
-        wget https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6-1/wkhtmltox_0.12.6-1.buster_arm64.deb  && apt install -y ./wkhtmltox_0.12.6-1.buster_arm64.deb && \
-        rm ./wkhtmltox_0.12.6-1.buster_arm64.deb; \
-    fi && \
-    apt-get clean && \
+# Upstream's patched Qt Debian builds target Bookworm. Let Trixie's apt
+# resolve their runtime dependencies, and fail if the package is incompatible.
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+        amd64) checksum=98ba0d157b50d36f23bd0dedf4c0aa28c7b0c50fcdcdc54aa5b6bbba81a3941d ;; \
+        arm64) checksum=b6606157b27c13e044d0abbe670301f88de4e1782afca4f9c06a5817f3e03a9c ;; \
+        *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl fonts-dejavu-core fonts-liberation fonts-noto-core \
+        libldap2 libmagic1t64 libsasl2-modules libstdc++6 nodejs postgresql-client; \
+    curl -fsSL --retry 3 -o /tmp/wkhtmltox.deb \
+        "https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-3/wkhtmltox_0.12.6.1-3.bookworm_${TARGETARCH}.deb"; \
+    echo "${checksum}  /tmp/wkhtmltox.deb" | sha256sum -c -; \
+    apt-get install -y --no-install-recommends /tmp/wkhtmltox.deb; \
+    wkhtmltopdf --version | grep -F 'with patched qt'; \
+    rm -f /tmp/wkhtmltox.deb; \
     rm -rf /var/lib/apt/lists/*
 
-# Verify installation (skip for ARM64 to prevent build failures)
-RUN if [ "$TARGETARCH" = "amd64" ]; then wkhtmltopdf --version; fi
+COPY --from=assets /opt/rtlcss/node_modules/ /opt/rtlcss/node_modules/
+RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
+    python3 -m pip install --no-cache-dir --no-index /wheels/*.whl \
+    && python3 -m pip check
 
- 
-RUN apt-get clean && rm -rf /var/lib/apt/lists/*
-  
- 
-# Build and replace kwkhtmltopdf client
- 
-# Install latest postgresql-client
-RUN echo 'deb http://apt-archive.postgresql.org/pub/repos/apt/ bullseye-pgdg main' > /etc/apt/sources.list.d/pgdg.list \
-    && GNUPGHOME="$(mktemp -d)" \
-    && export GNUPGHOME \
-    && repokey='B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8' \
-    && gpg --batch --keyserver keyserver.ubuntu.com --recv-keys "${repokey}" \
-    && gpg --batch --armor --export "${repokey}" > /etc/apt/trusted.gpg.d/pgdg.gpg.asc \
-    && gpgconf --kill all \
-    && rm -rf "$GNUPGHOME" \
-    && apt-get update \
-    && apt-get install --no-install-recommends -y postgresql-client \
-    && rm -f /etc/apt/sources.list.d/pgdg.list \
-    && rm -rf /var/lib/apt/lists/*
+# Keep packages installed by Tower's USER odoo / pip layer outside data mounts.
+ENV ODOO_RC=/etc/odoo/odoo.conf \
+    ODOO_VERSION=16.0 \
+    HOME=/var/lib/odoo \
+    PYTHONUSERBASE=/opt/odoo-user \
+    PATH=/opt/odoo-user/bin:/opt/rtlcss/node_modules/.bin:${PATH}
+RUN groupadd --system odoo \
+    && useradd --system --gid odoo --home-dir /var/lib/odoo --shell /bin/bash odoo \
+    && install -d -o odoo -g odoo /var/lib/odoo /mnt/extra-addons /opt/odoo-user \
+    && install -d /etc/odoo \
+    && printf '%s\n' '[options]' 'addons_path = /mnt/extra-addons' 'data_dir = /var/lib/odoo' > "$ODOO_RC" \
+    && chown odoo:odoo "$ODOO_RC"
 
-# Install rtlcss
-RUN npm install -g rtlcss
+# Same module layout as debian/rules, including when Tower mounts its own config.
+COPY odoo/ /usr/local/lib/python3.11/site-packages/odoo/
+COPY addons/ /usr/local/lib/python3.11/site-packages/odoo/addons/
+COPY --chmod=755 odoo-bin /usr/local/bin/odoo
+COPY --chmod=755 docker/cetmix/entrypoint.py /usr/local/bin/cetmix-entrypoint
+RUN sed -i 's/\r$//' /usr/local/bin/odoo /usr/local/bin/cetmix-entrypoint
 
-# Install Odoo from private GitHub repository
-ENV ODOO_VERSION=16.0
-ENV DB_NAME=postgres
-ENV ODOO_BASE_URL=http://localhost:8069
-ENV ODOO_REPORT_URL=http://localhost:8069
-# Create odoo user and set up directories
-# Create odoo user first (without home directory yet)
-# Create odoo user and directory structure
-RUN useradd -r -s /bin/bash -U -d /opt/odoo odoo && \
-    mkdir -p /opt/odoo && \
-    chown odoo:odoo /opt/odoo
-
-# Clone Odoo repository with proper cleanup
-RUN rm -rf /opt/odoo && mkdir -p /opt/odoo
-COPY . /opt/odoo
-RUN chown -R odoo:odoo /opt/odoo
- 
-
-# Install Python deps: gevent==21.8.0 from Odoo requirements does not build on Py3.10 with current Cython;
-# preinstall gevent/greenlet with wheels, then drop those lines (same idea as the former ARM64-only path).
-RUN pip3 install --upgrade pip setuptools wheel && \
-    if [ "$TARGETARCH" = "arm64" ]; then \
-        pip3 install --prefer-binary \
-            --extra-index-url=https://www.piwheels.org/simple \
-            psycopg2-binary \
-            "gevent>=22.10.2" "greenlet>=2.0.0"; \
-    else \
-        pip3 install --prefer-binary "gevent>=22.10.2" "greenlet>=2.0.0"; \
-    fi && \
-    sed '/^[[:space:]]*gevent/d;/^[[:space:]]*greenlet/d' /opt/odoo/requirements.txt | pip3 install --no-cache-dir -r /dev/stdin && \
-    rm -rf /root/.cache/pip
-    
-
-
-# Copy configuration files
-COPY ./entrypoint.sh /
-COPY ./odoo.conf /etc/odoo/
-COPY ./requirements/16/requirements.txt /mnt/requirements.txt
-
-RUN pip3 install -U -r /mnt/requirements.txt
-
-# Set the default config file
-ENV ODOO_RC=/etc/odoo/odoo.conf
-COPY ./wait-for-psql.py /usr/local/bin/wait-for-psql.py
-COPY ./supervisord.conf /etc/supervisor/conf.d/supervisord.conf
-
-# Create necessary directories with proper permissions
-RUN mkdir -p /var/lib/odoo && \
-    chown odoo:odoo /var/lib/odoo && \
-    chmod 777 /var/lib/odoo
-
-# Later in your Dockerfile where you need 777 permissions (if absolutely required)
-RUN mkdir -p /var/lib/odoo/filestore && \
-    chown odoo:odoo /var/lib/odoo/filestore && \
-    chmod 777 /var/lib/odoo/filestore
-
- 
-
-RUN pip install  git+https://github.com/OCA/openupgradelib.git@master
-
-# Install Go for kwkhtmltopdf wrapper
-RUN if [ -z "${TARGETARCH}" ]; then \
-        TARGETARCH="$(dpkg --print-architecture)"; \
-    fi; \
-    case ${TARGETARCH} in \
-        "amd64") wget https://go.dev/dl/go1.23.4.linux-amd64.tar.gz && tar -C /usr/local -xzf go1.23.4.linux-amd64.tar.gz ;; \
-        "arm64") wget https://go.dev/dl/go1.23.4.linux-arm64.tar.gz && tar -C /usr/local -xzf go1.23.4.linux-arm64.tar.gz ;; \
-    esac && \
-    rm -f go1.23.4.linux-*.tar.gz
-
-# Set up kwkhtmltopdf wrapper
-RUN mv /usr/local/bin/wkhtmltopdf /usr/local/bin/wkhtmltopdf_local
-ENV WKHTMLTOPDF_PATH=/usr/local/bin/wkhtmltopdf_local
-ENV GOPATH=/root/go
-ENV PATH=$PATH:/root/go/bin:/usr/local/go/bin
-
-# Build and replace kwkhtmltopdf client
-COPY ./kwkhtmltopdf_client.go /tmp/
-RUN go build -o /usr/local/bin/wkhtmltopdf /tmp/kwkhtmltopdf_client.go && \
-    chmod +x /usr/local/bin/wkhtmltopdf
-
-# Set permissions
-RUN chown odoo /etc/odoo/odoo.conf && \
-    mkdir -p /mnt/extra-addons && \
-    chown -R odoo /mnt/extra-addons && \
-    mkdir -p /var/lib/odoo/filestore && \
-    chown odoo:odoo /var/lib/odoo/filestore
-RUN ln -s /opt/odoo/odoo-bin /usr/bin/odoo && \
-    chmod +x /usr/bin/odoo
- 
-RUN pip3 install --upgrade --force-reinstall greenlet>=2.0.0
-RUN  mkdir -p /daysum-cli   
-RUN pip3 install -e /opt/odoo  # This makes 'odoo' available globally
-RUN pip3 uninstall gevent greenlet -y
-RUN pip3  install "gevent==21.12.0" "greenlet==1.1.2"
-RUN pip3 install --no-cache-dir "setuptools>=65,<81" && \
-    python3 -c "import pkg_resources"
-    
-RUN if [ -n "$AUTH_USERNAME" ] && [ -n "$AUTH_PASSWORD" ]; then \
-        mkdir -p /etc/nginx && \
-        echo "$AUTH_PASSWORD" | htpasswd -ci /etc/nginx/.htpasswd "$AUTH_USERNAME" && \
-        chmod 644 /etc/nginx/.htpasswd; \
-    fi
-    
-EXPOSE 8080 8069 8072
-
+VOLUME ["/var/lib/odoo", "/mnt/extra-addons"]
+EXPOSE 8069 8072
 USER odoo
-ENTRYPOINT ["/bin/bash", "-c", "supervisord -c /etc/supervisor/conf.d/supervisord.conf"]
+RUN odoo --version && rtlcss --version && python3 -c "import odoo.addons.base, odoo.addons.web"
+ENTRYPOINT ["cetmix-entrypoint"]
+CMD ["odoo"]

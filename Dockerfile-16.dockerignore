@@ -1,0 +1,12 @@
+**
+!odoo/
+!addons/
+!odoo-bin
+!requirements.txt
+!docker/cetmix/entrypoint.py
+**/__pycache__/
+**/*.pyc
+**/.env
+**/.env.*
+**/config/
+odoo/filestore/
